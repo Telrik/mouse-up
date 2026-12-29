@@ -1,5 +1,10 @@
 #[cfg(windows)]
+#[path = "../../../src/resize.rs"]
+mod resize;
+
+#[cfg(windows)]
 mod hook {
+    use crate::resize::{is_resize_cursor, is_resize_hit};
     use std::{
         cell::RefCell,
         ptr::null_mut,
@@ -20,6 +25,7 @@ mod hook {
         spec: String,
         handle: HCURSOR,
         requested: Option<HCURSOR>,
+        drag_cursor: Option<HCURSOR>,
         show_hidden: bool,
     }
     impl Drop for Cursor {
@@ -42,15 +48,22 @@ mod hook {
     static DETOUR_LOCK: Mutex<()> = Mutex::new(());
     static DETACH_MESSAGE: OnceLock<u32> = OnceLock::new();
 
+    unsafe fn open_session() -> HANDLE {
+        // The name is constant for this thread. Only cache the name: holding
+        // the mapping open would keep a closed controller session alive.
+        thread_local! {
+            static NAME: Vec<u16> = format!(
+                "Local\\MouseUp-cursor-{}-{}\0",
+                unsafe { GetCurrentProcessId() },
+                unsafe { GetCurrentThreadId() }
+            ).encode_utf16().collect();
+        }
+        NAME.try_with(|name| OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()))
+            .unwrap_or(null_mut())
+    }
+
     unsafe fn session_exists() -> bool {
-        let name: Vec<u16> = format!(
-            "Local\\MouseUp-cursor-{}-{}\0",
-            GetCurrentProcessId(),
-            GetCurrentThreadId()
-        )
-        .encode_utf16()
-        .collect();
-        let mapping = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+        let mapping = open_session();
         if mapping.is_null() {
             return false;
         }
@@ -97,7 +110,11 @@ mod hook {
                 }
                 let previous = cursor.requested.unwrap_or_else(|| mouseup_actual_cursor());
                 cursor.requested = Some(requested);
-                real(if requested.is_null() && !cursor.show_hidden {
+                real(if is_resize_cursor(requested) {
+                    requested
+                } else if let Some(size) = cursor.drag_cursor {
+                    size
+                } else if requested.is_null() && !cursor.show_hidden {
                     requested
                 } else {
                     cursor.handle
@@ -114,10 +131,10 @@ mod hook {
             let _ = std::panic::catch_unwind(|| unsafe {
                 let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
                 let module = GetModuleHandleW(user32.as_ptr());
-                let Some(target) = GetProcAddress(module, b"SetCursor\0".as_ptr()) else {
+                let Some(target) = GetProcAddress(module, windows_sys::s!("SetCursor")) else {
                     return;
                 };
-                let Some(target_get) = GetProcAddress(module, b"GetCursor\0".as_ptr()) else {
+                let Some(target_get) = GetProcAddress(module, windows_sys::s!("GetCursor")) else {
                     return;
                 };
                 // A target can outlive MouseUp or be interrupted during teardown. Pin this
@@ -196,6 +213,7 @@ mod hook {
             if let Ok(mut cursor) = slot.try_borrow_mut() {
                 if let Some(cursor) = cursor.as_mut() {
                     cursor.requested = None;
+                    cursor.drag_cursor = None;
                 }
             }
         });
@@ -220,6 +238,8 @@ mod hook {
             if matches!(
                 msg.message,
                 WM_SETCURSOR
+                    | WM_ENTERSIZEMOVE
+                    | WM_EXITSIZEMOVE
                     | WM_MOUSEMOVE
                     | WM_KEYDOWN
                     | WM_CHAR
@@ -231,14 +251,7 @@ mod hook {
                     | WM_RBUTTONUP
             ) || msg.message >= WM_USER
             {
-                let name: Vec<u16> = format!(
-                    "Local\\MouseUp-cursor-{}-{}\0",
-                    GetCurrentProcessId(),
-                    GetCurrentThreadId()
-                )
-                .encode_utf16()
-                .collect();
-                let mapping = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+                let mapping = open_session();
                 let spec = if mapping.is_null() {
                     None
                 } else {
@@ -284,14 +297,35 @@ mod hook {
                                         spec,
                                         handle,
                                         requested,
+                                        drag_cursor: None,
                                         show_hidden,
                                     });
                                 }
                             }
                         }
-                        if let Some(cursor) = cursor.as_ref() {
+                        if let Some(cursor) = cursor.as_mut() {
                             install_detour();
-                            if !GetCursor().is_null() {
+                            // DefWindowProc can set the frame cursor without calling
+                            // the exported SetCursor. Observe the displayed handle,
+                            // not the last value requested through the detour.
+                            let actual = mouseup_actual_cursor();
+                            let resizing = is_resize_cursor(actual);
+                            if msg.message == WM_ENTERSIZEMOVE {
+                                cursor.drag_cursor = resizing.then_some(actual);
+                            } else if msg.message == WM_EXITSIZEMOVE {
+                                cursor.drag_cursor = None;
+                            }
+                            if cursor.drag_cursor.is_some() {
+                                return;
+                            }
+                            if actual != cursor.handle {
+                                cursor.requested = Some(actual);
+                            }
+                            if !actual.is_null()
+                                && actual != cursor.handle
+                                && !resizing
+                                && !(msg.message == WM_SETCURSOR && is_resize_hit(msg.lParam))
+                            {
                                 SetCursor(cursor.handle);
                             }
                         }

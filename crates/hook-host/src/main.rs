@@ -9,7 +9,7 @@ fn main() {
         thread,
     };
     use windows_sys::Win32::{
-        Foundation::{FreeLibrary, HWND},
+        Foundation::{FreeLibrary, FARPROC, HWND},
         System::{LibraryLoader::*, Threading::GetCurrentThreadId},
         UI::WindowsAndMessaging::*,
     };
@@ -83,14 +83,14 @@ fn main() {
             eprintln!("failed to load hook DLL");
             std::process::exit(3);
         }
-        let proc = GetProcAddress(module, b"mouseup_hook\0".as_ptr());
+        let proc = GetProcAddress(module, windows_sys::s!("mouseup_hook"));
         if proc.is_none() {
             eprintln!("hook export missing");
             std::process::exit(4);
         }
         let hook = SetWindowsHookExW(
             WH_CALLWNDPROCRET,
-            Some(std::mem::transmute(proc.unwrap())),
+            std::mem::transmute::<FARPROC, HOOKPROC>(proc),
             module,
             tid,
         );

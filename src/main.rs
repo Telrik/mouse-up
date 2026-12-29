@@ -10,9 +10,15 @@ mod bundle;
 #[cfg(windows)]
 mod catalog;
 #[cfg(windows)]
+mod hotkeys;
+#[cfg(windows)]
 mod model;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod resize;
+#[cfg(windows)]
+mod startup;
 #[cfg(windows)]
 mod tray;
 
@@ -22,8 +28,9 @@ mod app {
         backend::{self, Shared},
         bundle,
         catalog::SHAPES,
+        hotkeys,
         model::{self, Config},
-        overlay, tray,
+        overlay, startup, tray,
     };
     use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -31,7 +38,6 @@ mod app {
         collections::HashMap,
         fs,
         path::{Path, PathBuf},
-        ptr::null_mut,
         sync::{
             atomic::{AtomicBool, Ordering},
             mpsc::Receiver,
@@ -40,7 +46,7 @@ mod app {
         thread,
         time::Duration,
     };
-    use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const COLORS: [(&str, Color32); 12] = [
         ("Blue", Color32::from_rgb(37, 166, 248)),
@@ -104,63 +110,6 @@ mod app {
             };
         }
     }
-    fn start_hotkeys(shared: Arc<Mutex<Shared>>, alive: Arc<AtomicBool>, path: PathBuf) {
-        thread::spawn(move || unsafe {
-            let keys = [(101, b'Y'), (102, b'1'), (103, b'2'), (104, b'D')];
-            let registered: Vec<_> = keys
-                .into_iter()
-                .filter_map(|(id, key)| {
-                    (RegisterHotKey(
-                        null_mut(),
-                        id,
-                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                        key as u32,
-                    ) != 0)
-                        .then_some(id)
-                })
-                .collect();
-            if registered.len() != keys.len() {
-                shared.lock().unwrap().hotkey_ok = false;
-            }
-            let mut msg: MSG = std::mem::zeroed();
-            while alive.load(Ordering::Relaxed) {
-                while PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 {
-                    let active_app = backend::foreground_path();
-                    let mut state = shared.lock().unwrap();
-                    let changed = match msg.wParam as i32 {
-                        101 => {
-                            state.config.enabled = !state.config.enabled;
-                            true
-                        }
-                        102 | 103 => match active_app.as_deref() {
-                            Some(path) => state
-                                .config
-                                .cycle_app_cursor(path, msg.wParam as i32 == 102),
-                            None => state.config.cycle_cursor(msg.wParam as i32 == 102),
-                        },
-                        104 => {
-                            if let Some(path) = active_app.as_deref() {
-                                state.config.set_app_cursor(path, "@original");
-                            } else {
-                                state.config.enabled = false;
-                            }
-                            true
-                        }
-                        _ => false,
-                    };
-                    if changed {
-                        if let Err(e) = model::save(&path, &state.config) {
-                            state.status = format!("Could not save settings: {e}");
-                        }
-                    }
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            for id in registered {
-                UnregisterHotKey(null_mut(), id);
-            }
-        });
-    }
     #[derive(Clone, Copy, PartialEq)]
     enum Page {
         Cursor,
@@ -180,6 +129,9 @@ mod app {
         tray_rx: Receiver<tray::Event>,
         tray_thread: Option<thread::JoinHandle<()>>,
         tray_ready: bool,
+        start_in_tray: bool,
+        startup_enabled: Option<std::io::Result<bool>>,
+        startup_error: Option<String>,
         hidden: bool,
         quitting: bool,
     }
@@ -192,7 +144,7 @@ mod app {
         }
     }
     impl App {
-        fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf) -> Self {
+        fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf, start_in_tray: bool) -> Self {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             if let Ok(font) = fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
                 let mut fonts = egui::FontDefinitions::default();
@@ -244,17 +196,15 @@ mod app {
                 }
             };
             init_library(&bin, &mut config);
-            if config.library.is_empty() {
-                if error.is_empty() {
-                    error = "Cursor files not found. Build the standalone package with scripts/build.ps1.".into();
-                }
+            if config.library.is_empty() && error.is_empty() {
+                error =
+                    "Cursor files not found. Build the standalone package with scripts/build.ps1."
+                        .into();
             }
             let shared = Arc::new(Mutex::new(Shared {
                 config,
-                active: false,
                 status: "Waiting for an active application".into(),
-                hotkey_ok: true,
-                hovered_profile: None,
+                ..Default::default()
             }));
             let alive = Arc::new(AtomicBool::new(true));
             let window = cc
@@ -274,7 +224,7 @@ mod app {
                 config_path.clone(),
             );
             overlay::start(shared.clone(), alive.clone(), bin.clone());
-            start_hotkeys(shared.clone(), alive.clone(), config_path.clone());
+            hotkeys::start(shared.clone(), alive.clone(), config_path.clone());
             Self {
                 shared,
                 alive,
@@ -288,6 +238,9 @@ mod app {
                 tray_rx,
                 tray_thread: Some(tray_thread),
                 tray_ready: false,
+                start_in_tray,
+                startup_enabled: None,
+                startup_error: None,
                 hidden: false,
                 quitting: false,
             }
@@ -304,6 +257,37 @@ mod app {
                 .corner_radius(14)
                 .inner_margin(18)
                 .show(ui, body);
+        }
+        fn startup_setting(&mut self, ui: &mut egui::Ui) {
+            let mut enabled = match self.startup_enabled.get_or_insert_with(startup::enabled) {
+                Ok(enabled) => *enabled,
+                Err(e) => {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, "Start with Windows"));
+                    ui.colored_label(
+                        Color32::LIGHT_RED,
+                        format!("Cannot read startup settings. {e}"),
+                    );
+                    if ui.button("Retry").clicked() {
+                        self.startup_enabled = None;
+                    }
+                    return;
+                }
+            };
+            if ui.checkbox(&mut enabled, "Start with Windows").changed() {
+                self.startup_error = startup::set_enabled(enabled).err().map(|e| e.to_string());
+                self.startup_enabled = Some(startup::enabled());
+            }
+            ui.label(
+                RichText::new("Open MouseUp in the system tray when you sign in.")
+                    .color(MUTED)
+                    .small(),
+            );
+            if let Some(error) = &self.startup_error {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    format!("Could not change startup. {error}"),
+                );
+            }
         }
         fn applications_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cfg: &mut Config) {
             Self::heading(
@@ -653,7 +637,7 @@ mod app {
                 );
             });
             ui.label(
-                RichText::new("Ctrl+Alt+1 / 2: app shape   •   Ctrl+Alt+D: app original")
+                RichText::new("Ctrl+Alt+1 / 2  —  app shape   •   Ctrl+Alt+0  —  original cursor")
                     .color(MUTED)
                     .small(),
             );
@@ -661,19 +645,28 @@ mod app {
     }
     impl eframe::App for App {
         fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-            ctx.request_repaint_after(Duration::from_millis(200));
             let mut reopened = false;
             while let Ok(event) = self.tray_rx.try_recv() {
                 match event {
-                    tray::Event::Ready => self.tray_ready = true,
+                    tray::Event::Ready => {
+                        self.tray_ready = true;
+                        if std::mem::take(&mut self.start_in_tray) {
+                            self.hidden = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                    }
                     tray::Event::Hidden => self.hidden = true,
                     tray::Event::Unavailable => {
                         self.tray_ready = false;
+                        self.start_in_tray = false;
+                        self.hidden = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         self.error =
                             "Notification area unavailable; normal minimize remains enabled."
                                 .into();
                     }
                     tray::Event::Open => {
+                        self.start_in_tray = false;
                         self.hidden = false;
                         reopened = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -699,9 +692,23 @@ mod app {
                 self.hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
-            let (mut cfg, status, active, hotkey_ok) = {
+            // Tray events request a repaint, so a hidden window needs no UI timer.
+            if self.hidden || self.quitting {
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+            if reopened || ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+                self.startup_enabled = None;
+                self.startup_error = None;
+            }
+            let (mut cfg, status, active, unavailable_hotkeys) = {
                 let s = self.shared.lock().unwrap();
-                (s.config.clone(), s.status.clone(), s.active, s.hotkey_ok)
+                (
+                    s.config.clone(),
+                    s.status.clone(),
+                    s.active,
+                    s.unavailable_hotkeys.clone(),
+                )
             };
             let before = cfg.clone();
             egui::SidePanel::left("navigation")
@@ -803,6 +810,8 @@ mod app {
                         }
                         if response.clicked() {
                             self.page = page;
+                            self.startup_enabled = None;
+                            self.startup_error = None;
                         }
                     }
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -838,6 +847,9 @@ mod app {
                                 "Control how MouseUp works in the background.",
                             );
                             Self::card(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                self.startup_setting(ui);
+                                ui.add_space(8.);
                                 ui.checkbox(
                                     &mut cfg.software_overlay,
                                     "Show the selected cursor when Windows hides it",
@@ -856,7 +868,7 @@ mod app {
                                 }
                                 ui.label(
                                     RichText::new(
-                                        "Minimize or close to tray; click its icon to reopen.",
+                                        "Minimize or close to tray. Click the icon to reopen.",
                                     )
                                     .color(MUTED)
                                     .small(),
@@ -864,12 +876,12 @@ mod app {
                                 ui.add_space(12.);
                                 ui.label(RichText::new("HOTKEYS").color(MUTED).size(11.).strong());
                                 ui.label("Ctrl+Alt+1 / 2  —  change shape for active app");
-                                ui.label("Ctrl+Alt+D  —  original cursor for active app");
+                                ui.label("Ctrl+Alt+0  —  original cursor for active app");
                                 ui.label("Ctrl+Alt+Y  —  pause / resume");
-                                if !hotkey_ok {
+                                if !unavailable_hotkeys.is_empty() {
                                     ui.colored_label(
                                         Color32::YELLOW,
-                                        "One or more hotkeys are already in use.",
+                                        hotkeys::warning(&unavailable_hotkeys),
                                     );
                                 }
                             });
@@ -906,6 +918,9 @@ mod app {
             Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS},
             System::Threading::CreateMutexW,
         };
+        let start_in_tray = std::env::args_os()
+            .skip(1)
+            .any(|arg| arg == startup::TRAY_ARG);
         let name: Vec<u16> = "Local\\MouseUp-single-instance\0".encode_utf16().collect();
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if mutex.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -913,7 +928,7 @@ mod app {
                 unsafe {
                     let class: Vec<u16> = "MouseUpTrayWindow\0".encode_utf16().collect();
                     let previous = FindWindowW(class.as_ptr(), class.as_ptr());
-                    if !previous.is_null() {
+                    if !previous.is_null() && !start_in_tray {
                         PostMessageW(previous, tray::RESTORE_MESSAGE, 0, 0);
                     }
                     CloseHandle(mutex);
@@ -930,6 +945,7 @@ mod app {
         };
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
+                .with_active(!start_in_tray)
                 .with_inner_size([780., 560.])
                 .with_min_inner_size([710., 500.])
                 .with_maximize_button(false)
@@ -943,7 +959,7 @@ mod app {
         if let Err(e) = eframe::run_native(
             "MouseUp",
             options,
-            Box::new(move |cc| Ok(Box::new(App::new(cc, dir)))),
+            Box::new(move |cc| Ok(Box::new(App::new(cc, dir, start_in_tray)))),
         ) {
             eprintln!("{e}");
         }
@@ -963,8 +979,10 @@ mod app {
                 fs::create_dir_all(&p).unwrap();
                 fs::write(p.join("Blue.cur"), []).unwrap();
             }
-            let mut c = Config::default();
-            c.preferred_cursor = "@yolo\\Bag\\Blue.cur".into();
+            let mut c = Config {
+                preferred_cursor: "@yolo\\Bag\\Blue.cur".into(),
+                ..Config::default()
+            };
             init_library(&dir, &mut c);
             assert_eq!(c.library.len(), 2);
             assert_eq!(c.preferred_cursor, cursor_id("Arrow", "Blue"));
@@ -976,7 +994,6 @@ mod app {
             fs::remove_dir_all(dir).unwrap();
         }
         #[test]
-        #[ignore = "requires original cursor files extracted from the supplied installer"]
         fn all_curated_cursors_load_and_preview() {
             let root = std::env::var_os("MOUSEUP_TEST_ASSET_DIR")
                 .map(PathBuf::from)

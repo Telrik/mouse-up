@@ -286,7 +286,7 @@ pub fn start(shared: Arc<Mutex<Shared>>, alive: Arc<AtomicBool>, bin: PathBuf) {
         let mut shown = false;
         let mut last_system_cursor: HCURSOR = null_mut();
         let mut system_cursor_empty = false;
-        let mut hidden_since: Option<Instant> = None;
+        let mut hidden_since: Option<(u32, Instant)> = None;
         while alive.load(Ordering::Relaxed) {
             let selected = {
                 let s = shared.lock().unwrap();
@@ -296,19 +296,11 @@ pub fn start(shared: Arc<Mutex<Shared>>, alive: Arc<AtomicBool>, bin: PathBuf) {
                     None
                 }
             };
+            let selected_pid = selected.as_ref().map(|(pid, _)| *pid);
             let mut info: CURSORINFO = zeroed();
             info.cbSize = size_of::<CURSORINFO>() as u32;
-            let mut point = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut point);
-            let fg = GetAncestor(WindowFromPoint(point), GA_ROOT);
-            let mut pid = 0;
-            GetWindowThreadProcessId(fg, &mut pid);
-            let mut bounds: RECT = zeroed();
-            let mut top = POINT { x: 0, y: 0 };
-            let mut clip: RECT = zeroed();
-            let cursor_info_ok = GetCursorInfo(&mut info) != 0;
-            if selected.as_ref().is_some_and(|(p, _)| *p == pid)
-                && cursor_info_ok
+            let cursor_info_ok = selected_pid.is_some() && GetCursorInfo(&mut info) != 0;
+            if cursor_info_ok
                 && info.flags == CURSOR_SHOWING
                 && !info.hCursor.is_null()
                 && info.hCursor != last_system_cursor
@@ -325,32 +317,23 @@ pub fn start(shared: Arc<Mutex<Shared>>, alive: Arc<AtomicBool>, bin: PathBuf) {
                 );
             // A short hidden state is common during text input and window changes.
             // Wait for it to settle before creating an independent cursor window.
-            if hidden && selected.as_ref().is_some_and(|(p, _)| *p == pid) {
-                hidden_since.get_or_insert_with(Instant::now);
-            } else {
-                hidden_since = None;
-            }
-            let valid = selected.as_ref().is_some_and(|(p, _)| *p == pid)
-                && !fg.is_null()
-                && hidden_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(250))
-                && GetClientRect(fg, &mut bounds) != 0
-                && ClientToScreen(fg, &mut top) != 0
-                && info.ptScreenPos.x >= top.x
-                && info.ptScreenPos.y >= top.y
-                && info.ptScreenPos.x < top.x + bounds.right
-                && info.ptScreenPos.y < top.y + bounds.bottom
-                && (GetClipCursor(&mut clip) == 0
-                    || clip.right - clip.left > 32
-                    || clip.bottom - clip.top > 32);
-            if valid {
-                let profile = &selected.as_ref().unwrap().1;
-                let path = backend::cursor_path(&profile.cursor, &bin);
-                let key = path.to_string_lossy().into_owned();
+            let ready = overlay_ready(
+                &mut hidden_since,
+                selected_pid.filter(|_| hidden),
+                Instant::now(),
+            );
+            // GetCursorInfo already provides screen coordinates. Only look up
+            // the window and resolve the cursor file when an overlay is needed.
+            if let Some((_, profile)) = selected
+                .filter(|(pid, _)| ready.is_some() && in_client_area(*pid, info.ptScreenPos))
+            {
                 let size = profile.size as i32;
                 if cached
                     .as_ref()
-                    .is_none_or(|(p, s, _)| *p != key || *s != size)
+                    .is_none_or(|(key, old_size, _)| *key != profile.cursor || *old_size != size)
                 {
+                    let key = profile.cursor.clone();
+                    let path = backend::cursor_path(&key, &bin);
                     if shown {
                         ShowWindow(hwnd, SW_HIDE);
                     }
@@ -378,25 +361,79 @@ pub fn start(shared: Arc<Mutex<Shared>>, alive: Arc<AtomicBool>, bin: PathBuf) {
                         );
                     }
                 }
-            } else {
-                if shown {
-                    ShowWindow(hwnd, SW_HIDE);
-                    shown = false;
-                }
+            } else if shown {
+                ShowWindow(hwnd, SW_HIDE);
+                shown = false;
             }
             let mut msg: MSG = zeroed();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            thread::sleep(Duration::from_millis(16));
+            thread::sleep(Duration::from_millis(if selected_pid.is_some() {
+                16
+            } else {
+                50
+            }));
         }
         DestroyWindow(hwnd);
     });
 }
+
+fn overlay_ready(
+    since: &mut Option<(u32, Instant)>,
+    hidden_pid: Option<u32>,
+    now: Instant,
+) -> Option<u32> {
+    if since.map(|(pid, _)| pid) != hidden_pid {
+        *since = hidden_pid.map(|pid| (pid, now));
+    }
+    since
+        .filter(|(_, start)| now.duration_since(*start) >= Duration::from_millis(250))
+        .map(|(pid, _)| pid)
+}
+
+unsafe fn in_client_area(pid: u32, point: POINT) -> bool {
+    let fg = GetAncestor(WindowFromPoint(point), GA_ROOT);
+    let mut owner = 0;
+    let mut bounds: RECT = zeroed();
+    let mut top: POINT = zeroed();
+    let mut clip: RECT = zeroed();
+    !fg.is_null()
+        && GetWindowThreadProcessId(fg, &mut owner) != 0
+        && owner == pid
+        && GetClientRect(fg, &mut bounds) != 0
+        && ClientToScreen(fg, &mut top) != 0
+        && point.x >= top.x
+        && point.y >= top.y
+        && point.x < top.x + bounds.right
+        && point.y < top.y + bounds.bottom
+        && (GetClipCursor(&mut clip) == 0
+            || clip.right - clip.left > 32
+            || clip.bottom - clip.top > 32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn switching_windows_or_showing_the_cursor_resets_the_delay() {
+        let mut since = None;
+        let now = Instant::now();
+        let later = now + Duration::from_millis(250);
+        assert_eq!(overlay_ready(&mut since, Some(1), now), None);
+        assert_eq!(
+            overlay_ready(&mut since, Some(1), now + Duration::from_millis(249)),
+            None
+        );
+        assert_eq!(overlay_ready(&mut since, Some(1), later), Some(1));
+        assert_eq!(overlay_ready(&mut since, Some(2), later), None);
+        assert_eq!(overlay_ready(&mut since, None, later), None);
+        assert_eq!(
+            overlay_ready(&mut since, Some(2), later + Duration::from_secs(1)),
+            None
+        );
+    }
     #[test]
     fn system_cursor_renders_with_transparency() {
         unsafe {

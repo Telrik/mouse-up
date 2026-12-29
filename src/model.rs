@@ -208,6 +208,14 @@ pub fn load(path: &Path) -> io::Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn pink_cursors() -> Config {
+        Config {
+            library: ["Arrow", "Circle", "Cross", "CrossX"]
+                .map(|s| format!("@yolo\\{s}\\Pink.cur"))
+                .to_vec(),
+            ..Config::default()
+        }
+    }
     #[test]
     fn config_roundtrip_and_profile_matching() {
         let mut c = Config::default();
@@ -237,10 +245,7 @@ mod tests {
 
     #[test]
     fn hotkeys_cycle_global_shape_and_preserve_color() {
-        let mut c = Config::default();
-        c.library = ["Arrow", "Circle", "Cross", "CrossX"]
-            .map(|s| format!("@yolo\\{s}\\Pink.cur"))
-            .to_vec();
+        let mut c = pink_cursors();
         assert!(c.select_cursor("@yolo\\Arrow\\Pink.cur"));
         assert!(c.cycle_cursor(true));
         assert_eq!(c.preferred_cursor, "@yolo\\Circle\\Pink.cur");
@@ -258,8 +263,10 @@ mod tests {
 
     #[test]
     fn app_override_original_and_global_are_remembered() {
-        let mut c = Config::default();
-        c.library = vec!["first.cur".into(), "chosen.cur".into()];
+        let mut c = Config {
+            library: vec!["first.cur".into(), "chosen.cur".into()],
+            ..Config::default()
+        };
         c.profiles.push(Profile {
             executable: "game.exe".into(),
             cursor: "first.cur".into(),
@@ -284,10 +291,7 @@ mod tests {
 
     #[test]
     fn app_hotkeys_change_only_one_app_and_keep_color() {
-        let mut c = Config::default();
-        c.library = ["Arrow", "Circle", "Cross", "CrossX"]
-            .map(|s| format!("@yolo\\{s}\\Pink.cur"))
-            .to_vec();
+        let mut c = pink_cursors();
         c.select_cursor("@yolo\\Arrow\\Pink.cur");
         assert!(c.cycle_app_cursor("game.exe", true));
         assert_eq!(
@@ -307,10 +311,12 @@ mod tests {
 
     #[test]
     fn hotkeys_cycle_all_sixteen_shapes_in_catalog_order() {
-        let mut c = Config::default();
-        c.library = crate::catalog::SHAPES
-            .map(|s| format!("@yolo\\{s}\\Blue.cur"))
-            .to_vec();
+        let mut c = Config {
+            library: crate::catalog::SHAPES
+                .map(|s| format!("@yolo\\{s}\\Blue.cur"))
+                .to_vec(),
+            ..Config::default()
+        };
         c.select_cursor("@yolo\\Arrow\\Blue.cur");
         for shape in crate::catalog::SHAPES
             .iter()
@@ -324,8 +330,10 @@ mod tests {
 
     #[test]
     fn ui_edits_preserve_apps_discovered_at_the_same_time() {
-        let mut current = Config::default();
-        current.library = vec!["one.cur".into(), "two.cur".into()];
+        let mut current = Config {
+            library: vec!["one.cur".into(), "two.cur".into()],
+            ..Config::default()
+        };
         current.select_cursor("one.cur");
         let before = current.clone();
         let mut edited = before.clone();

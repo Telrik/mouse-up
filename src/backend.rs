@@ -1,4 +1,5 @@
 use crate::model::{Config, Profile};
+use crate::resize::{is_resize_cursor, is_resize_hit};
 use std::{
     io::{BufRead, BufReader, Read},
     os::windows::{
@@ -21,12 +22,24 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+#[derive(Default)]
 pub struct Shared {
     pub config: Config,
     pub active: bool,
     pub status: String,
-    pub hotkey_ok: bool,
-    pub hovered_profile: Option<(u32, Profile)>,
+    pub unavailable_hotkeys: Vec<u8>,
+    pub hovered_profile: Option<(u32, Arc<Profile>)>,
+}
+impl Shared {
+    fn update_overlay(&mut self, selected: Option<(u32, &Profile)>) {
+        let current = self
+            .hovered_profile
+            .as_ref()
+            .map(|(pid, profile)| (*pid, profile.as_ref()));
+        if current != selected {
+            self.hovered_profile = selected.map(|(pid, profile)| (pid, Arc::new(profile.clone())));
+        }
+    }
 }
 static OWN_CURSOR_CONTEXT: OnceLock<(Arc<Mutex<Shared>>, PathBuf)> = OnceLock::new();
 thread_local! {
@@ -34,7 +47,12 @@ thread_local! {
 }
 
 unsafe extern "system" fn own_cursor_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && lparam != 0 && (*(lparam as *const CWPRETSTRUCT)).message == WM_SETCURSOR {
+    if code >= 0 && lparam != 0 {
+        let msg = &*(lparam as *const CWPRETSTRUCT);
+        if msg.message != WM_SETCURSOR || is_resize_hit(msg.lParam) || is_resize_cursor(GetCursor())
+        {
+            return CallNextHookEx(null_mut(), code, wparam, lparam);
+        }
         if let Some((shared, bin)) = OWN_CURSOR_CONTEXT.get() {
             if let Ok(state) = shared.try_lock() {
                 if let Some(profile) = state.config.app_profile("") {
@@ -85,7 +103,49 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn target(hwnd: HWND) -> Option<Target> {
+// Resolve the image path and architecture once per hovered process. The
+// handle lets us detect exit even if Windows immediately reuses the PID.
+struct ProcessInfo {
+    handle: OwnedHandle,
+    pid: u32,
+    path: String,
+    x86: bool,
+}
+
+impl ProcessInfo {
+    fn running(&self, pid: u32) -> bool {
+        let mut code = 0;
+        self.pid == pid
+            && unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) } != 0
+            && code == STILL_ACTIVE as u32
+    }
+
+    fn query(pid: u32) -> Option<Self> {
+        unsafe {
+            let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if raw.is_null() {
+                return None;
+            }
+            let handle = OwnedHandle::from_raw_handle(raw);
+            let mut buf = vec![0u16; 32768];
+            let mut len = buf.len() as u32;
+            let mut wow = 0;
+            if QueryFullProcessImageNameW(raw, 0, buf.as_mut_ptr(), &mut len) == 0
+                || IsWow64Process(raw, &mut wow) == 0
+            {
+                return None;
+            }
+            Some(Self {
+                handle,
+                pid,
+                path: String::from_utf16_lossy(&buf[..len as usize]),
+                x86: wow != 0,
+            })
+        }
+    }
+}
+
+fn target(hwnd: HWND, cached: &mut Option<ProcessInfo>) -> Option<Target> {
     unsafe {
         if hwnd.is_null() {
             return None;
@@ -95,39 +155,40 @@ fn target(hwnd: HWND) -> Option<Target> {
         if tid == 0 {
             return None;
         }
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
+        if cached.as_ref().is_none_or(|info| !info.running(pid)) {
+            *cached = ProcessInfo::query(pid);
         }
-        let mut buf = vec![0u16; 32768];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0;
-        let mut wow = 0;
-        let arch_ok = IsWow64Process(handle, &mut wow) != 0;
-        CloseHandle(handle);
-        if !ok || !arch_ok {
-            return None;
-        }
+        let info = cached.as_ref()?;
         Some(Target {
             pid,
             tid,
-            path: String::from_utf16_lossy(&buf[..len as usize]),
-            x86: wow != 0,
+            path: info.path.clone(),
+            x86: info.x86,
             hwnd: hwnd as isize,
         })
     }
 }
 pub fn foreground_path() -> Option<String> {
     unsafe {
-        let target = target(GetForegroundWindow())?;
+        let target = target(GetForegroundWindow(), &mut None)?;
         (target.pid != std::process::id()).then_some(target.path)
     }
 }
-fn hovered() -> Option<Target> {
+fn hovered(cached: &mut Option<ProcessInfo>) -> Option<Target> {
     unsafe {
+        // The pointer can outrun a resizing window and briefly cross onto
+        // another application. Keep the session with the window being sized.
+        let mut gui: GUITHREADINFO = std::mem::zeroed();
+        gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut gui) != 0
+            && gui.flags & GUI_INMOVESIZE != 0
+            && !gui.hwndMoveSize.is_null()
+        {
+            return target(gui.hwndMoveSize, cached);
+        }
         let mut point = POINT { x: 0, y: 0 };
         (GetCursorPos(&mut point) != 0)
-            .then(|| target(WindowFromPoint(point)))
+            .then(|| target(WindowFromPoint(point), cached))
             .flatten()
     }
 }
@@ -146,11 +207,60 @@ fn refresh_cursor(target: &Target) {
         {
             return;
         }
-        PostMessageW(
+        // A synthetic HTCLIENT can undo the native resize cursor on attach
+        // or detach. Don't interrupt capture, or queue a stale hit behind input.
+        let mut gui: GUITHREADINFO = std::mem::zeroed();
+        gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(target.tid, &mut gui) == 0
+            || !gui.hwndCapture.is_null()
+            || gui.flags & GUI_INMOVESIZE != 0
+        {
+            return;
+        }
+        let coords = (point.x as u16 as u32) | ((point.y as u32) << 16);
+        let mut hit = 0;
+        let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT;
+        if SendMessageTimeoutW(
+            hovered,
+            WM_NCHITTEST,
+            0,
+            coords as LPARAM,
+            flags,
+            50,
+            &mut hit,
+        ) == 0
+            || hit as i16 <= 0
+        {
+            return;
+        }
+        let mut now = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut now) == 0
+            || now.x != point.x
+            || now.y != point.y
+            || WindowFromPoint(now) != hovered
+        {
+            return;
+        }
+        let event = if hit == HTCLIENT as usize {
+            // Splitters can set a size cursor in WM_MOUSEMOVE even though
+            // the class cursor for HTCLIENT is just an arrow.
+            let mut info: CURSORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut info) != 0 && is_resize_cursor(info.hCursor) {
+                return;
+            }
+            WM_MOUSEMOVE
+        } else {
+            WM_NCMOUSEMOVE
+        };
+        SendMessageTimeoutW(
             hovered,
             WM_SETCURSOR,
             hovered as usize,
-            (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16),
+            (hit as u16 as isize) | ((event as isize) << 16),
+            flags,
+            50,
+            null_mut(),
         );
     }
 }
@@ -206,17 +316,41 @@ struct SystemCursor {
     cursor: String,
     size: u32,
 }
+
+fn helper_ready(child: &mut Child) -> bool {
+    let Some(stdout) = child.stdout.take() else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .is_ok_and(|line| line.trim() == "READY")
+}
+
+// Both helpers release their resources on pipe closure. Allow cleanup
+// before resorting to termination and always reap the child.
+fn stop_helper(child: &mut Child) -> bool {
+    child.stdin.take();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                return child.wait().is_ok_and(|status| status.success());
+            }
+        }
+    }
+}
+
 impl Drop for SystemCursor {
     fn drop(&mut self) {
-        self.child.stdin.take();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-        }
-        let restored = self.child.wait().is_ok_and(|status| status.success());
+        let restored = stop_helper(&mut self.child);
         unsafe {
             if restored {
                 DestroyCursor(self.backup);
@@ -260,17 +394,7 @@ fn system_cursor(cursor: &str, size: u32, bin: &Path) -> Result<SystemCursor, St
             return Err(format!("Could not start the system cursor helper: {error}"));
         }
     };
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
-        let _ = tx.send(line);
-    });
-    if !rx
-        .recv_timeout(Duration::from_secs(5))
-        .is_ok_and(|line| line.trim() == "READY")
-    {
+    if !helper_ready(&mut child) {
         let _ = child.kill();
         let _ = child.wait();
         unsafe {
@@ -288,15 +412,7 @@ fn system_cursor(cursor: &str, size: u32, bin: &Path) -> Result<SystemCursor, St
 impl Drop for Session {
     fn drop(&mut self) {
         drop(self.mapping.take());
-        self.child.stdin.take();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
+        stop_helper(&mut self.child);
         refresh_cursor(&self.target);
     }
 }
@@ -376,19 +492,8 @@ fn attach(
             .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| e.to_string())?;
-        if let Some(stdout) = child.stdout.take() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            thread::spawn(move || {
-                let mut line = String::new();
-                let _ = BufReader::new(stdout).read_line(&mut line);
-                let _ = tx.send(line);
-            });
-            if rx
-                .recv_timeout(Duration::from_secs(5))
-                .is_ok_and(|line| line.trim() == "READY")
-            {
-                return Ok(child);
-            }
+        if helper_ready(&mut child) {
+            return Ok(child);
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -428,8 +533,14 @@ pub fn start(
         let mut last_failure = Instant::now() - Duration::from_secs(10);
         let mut last_system_failure = Instant::now() - Duration::from_secs(10);
         let mut last_target = None;
+        let mut cached = None;
         while alive.load(Ordering::Relaxed) {
-            let t = hovered();
+            let t = if shared.lock().unwrap().config.enabled {
+                hovered(&mut cached)
+            } else {
+                cached = None;
+                None
+            };
             let (enabled, profile, show_hidden, preferred, size, target) = {
                 let s = shared.lock().unwrap();
                 let p = t.as_ref().and_then(|t| s.config.app_profile(&t.path));
@@ -574,14 +685,15 @@ pub fn start(
                 s.active = session.is_some() || own_hook.is_some();
                 // Do not draw the software cursor when hook installation failed or
                 // while switching targets: it would appear over the normal cursor.
-                s.hovered_profile = session
+                let selected = session
                     .as_ref()
-                    .map(|session| (session.target.pid, session.profile.clone()))
+                    .map(|session| (session.target.pid, &session.profile))
                     .or_else(|| {
                         own_hook
                             .as_ref()
-                            .map(|(target, profile, _)| (target.pid, profile.clone()))
+                            .map(|(target, profile, _)| (target.pid, profile))
                     });
+                s.update_overlay(selected);
                 if own_hook.is_some() {
                     s.status = "Cursor active".into();
                 }
@@ -610,6 +722,68 @@ pub fn start(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn overlay_reuses_unchanged_profiles_and_tracks_process_and_size() {
+        let mut shared = Shared::default();
+        let mut profile = Profile {
+            cursor: "blue.cur".into(),
+            ..Default::default()
+        };
+        shared.update_overlay(Some((1, &profile)));
+        let first = shared.hovered_profile.as_ref().unwrap().1.clone();
+        shared.update_overlay(Some((1, &profile.clone())));
+        assert!(Arc::ptr_eq(
+            &first,
+            &shared.hovered_profile.as_ref().unwrap().1
+        ));
+        profile.size = 32;
+        shared.update_overlay(Some((1, &profile)));
+        assert_eq!(first.size, 64);
+        assert_eq!(shared.hovered_profile.as_ref().unwrap().1.size, 32);
+        shared.update_overlay(Some((2, &profile)));
+        assert_eq!(shared.hovered_profile.as_ref().unwrap().0, 2);
+        shared.update_overlay(None);
+        assert!(shared.hovered_profile.is_none());
+    }
+
+    #[test]
+    fn cached_process_must_be_alive_and_match_the_current_pid() {
+        let pid = std::process::id();
+        let info = ProcessInfo::query(pid).unwrap();
+        assert!(info.running(pid));
+        assert!(!info.running(0));
+        assert_eq!(PathBuf::from(&info.path), std::env::current_exe().unwrap());
+    }
+
+    #[test]
+    fn resize_detection_distinguishes_edges_and_splitters_from_normal_input() {
+        for hit in [
+            HTLEFT,
+            HTRIGHT,
+            HTTOP,
+            HTBOTTOM,
+            HTTOPLEFT,
+            HTTOPRIGHT,
+            HTBOTTOMLEFT,
+            HTBOTTOMRIGHT,
+            HTGROWBOX,
+        ] {
+            assert!(is_resize_hit((hit | (WM_NCMOUSEMOVE << 16)) as LPARAM));
+        }
+        for hit in [HTCLIENT, HTCAPTION, HTBORDER, HTCLOSE, HTNOWHERE] {
+            assert!(!is_resize_hit((hit | (WM_MOUSEMOVE << 16)) as LPARAM));
+        }
+        assert!(!is_resize_cursor(null_mut()));
+        unsafe {
+            for id in [IDC_SIZEWE, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZENESW] {
+                assert!(is_resize_cursor(LoadCursorW(null_mut(), id)));
+            }
+            for id in [IDC_ARROW, IDC_IBEAM, IDC_HAND] {
+                assert!(!is_resize_cursor(LoadCursorW(null_mut(), id)));
+            }
+        }
+    }
 
     #[test]
     #[ignore = "temporarily changes the current desktop's normal system cursor"]
@@ -671,22 +845,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires locally extracted cursor assets and a Windows desktop"]
+    #[ignore = "requires a Windows desktop"]
     fn own_window_cursor_changes_without_external_dll() {
         unsafe {
             let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/yolomouse");
-            let mut config = Config::default();
-            config.library = vec![
-                "@yolo\\Arrow\\Blue.cur".into(),
-                "@yolo\\Circle\\Pink.cur".into(),
-            ];
+            let mut config = Config {
+                library: vec![
+                    "@yolo\\Arrow\\Blue.cur".into(),
+                    "@yolo\\Circle\\Pink.cur".into(),
+                ],
+                ..Config::default()
+            };
             config.select_cursor(&config.library[0].clone());
             let shared = Arc::new(Mutex::new(Shared {
                 config,
-                active: false,
-                status: String::new(),
-                hotkey_ok: true,
-                hovered_profile: None,
+                ..Default::default()
             }));
             assert!(OWN_CURSOR_CONTEXT.set((shared.clone(), bin)).is_ok());
             let name = wide("STATIC");
@@ -694,7 +867,7 @@ mod tests {
                 0,
                 name.as_ptr(),
                 name.as_ptr(),
-                WS_OVERLAPPED,
+                WS_OVERLAPPEDWINDOW,
                 0,
                 0,
                 100,
@@ -717,6 +890,22 @@ mod tests {
             SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, HTCLIENT as isize);
             let first = GetCursor();
             assert!(!first.is_null() && first != arrow);
+            for (hit, id) in [
+                (HTLEFT, IDC_SIZEWE),
+                (HTRIGHT, IDC_SIZEWE),
+                (HTTOP, IDC_SIZENS),
+                (HTBOTTOM, IDC_SIZENS),
+                (HTTOPLEFT, IDC_SIZENWSE),
+                (HTBOTTOMRIGHT, IDC_SIZENWSE),
+                (HTTOPRIGHT, IDC_SIZENESW),
+                (HTBOTTOMLEFT, IDC_SIZENESW),
+            ] {
+                let edge = (hit | (WM_NCMOUSEMOVE << 16)) as isize;
+                SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, edge);
+                assert_eq!(GetCursor(), LoadCursorW(null_mut(), id));
+                SendMessageW(hwnd, WM_SETCURSOR, hwnd as usize, HTCLIENT as isize);
+                assert_eq!(GetCursor(), first);
+            }
             shared
                 .lock()
                 .unwrap()
@@ -810,7 +999,11 @@ mod tests {
                     .unwrap_or_default()
                     .ends_with("replaced")
                 {
-                    assert!(Instant::now() < deadline, "cursor not replaced");
+                    assert!(
+                        Instant::now() < deadline,
+                        "cursor probe failed: {:?}",
+                        fs::read_to_string(&result)
+                    );
                     thread::sleep(Duration::from_millis(20));
                 }
                 // Closing the controller pipe also models abrupt controller exit; the

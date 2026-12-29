@@ -38,7 +38,7 @@ fn main() {
                     TextOutW(dc, 20, 20, text.as_ptr(), text.len() as i32);
                     let brush = CreateSolidBrush(0x00ffffff);
                     let old = SelectObject(dc, brush);
-                    let pen = CreatePen(PS_SOLID as i32, 2, 0);
+                    let pen = CreatePen(PS_SOLID, 2, 0);
                     let op = SelectObject(dc, pen);
                     let points = [
                         POINT { x: X, y: Y },

@@ -1,4 +1,4 @@
-param([string]$OutputDirectory = 'dist-single')
+param([string]$OutputDirectory = 'dist-single', [switch]$HelpersOnly)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
@@ -7,13 +7,14 @@ try {
         throw 'Cursor files are missing from assets\yolomouse\Cursors.'
     }
     foreach ($target in @('x86_64-pc-windows-msvc','i686-pc-windows-msvc')) {
-        cargo build --release --target $target -p mouseup-hook -p mouseup-hook-host
+        cargo build --locked --release --target $target -p mouseup-hook -p mouseup-hook-host
         if ($LASTEXITCODE -ne 0) { throw "Hook build failed: $target" }
     }
+    if ($HelpersOnly) { return }
     $previousBundle = $env:MOUSEUP_BUNDLE
     try {
         $env:MOUSEUP_BUNDLE = '1'
-        cargo build --release -p mouseup
+        cargo build --locked --release -p mouseup
         if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
     } finally { $env:MOUSEUP_BUNDLE = $previousBundle }
     New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
