@@ -4,6 +4,8 @@ use std::{env, ffi::OsString, io, os::windows::ffi::OsStrExt, path::Path};
 use winreg::{enums::*, RegKey};
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const SETTINGS: &str = r"Software\MouseUp";
+const INITIALIZED: &str = "StartupInitialized";
 const NAME: &str = "MouseUp";
 pub const TRAY_ARG: &str = "--tray";
 
@@ -54,9 +56,7 @@ fn update(key: &RegKey, cmd: &OsString, enable: bool) -> io::Result<()> {
     }
 }
 
-pub fn set_enabled(enable: bool) -> io::Result<()> {
-    let cmd = command(&env::current_exe()?)?;
-    let root = RegKey::predef(HKEY_CURRENT_USER);
+fn set_registration(root: &RegKey, cmd: &OsString, enable: bool) -> io::Result<()> {
     let flags = KEY_QUERY_VALUE | KEY_SET_VALUE;
     let key = if enable {
         root.create_subkey_with_flags(RUN, flags)?.0
@@ -66,7 +66,38 @@ pub fn set_enabled(enable: bool) -> io::Result<()> {
             other => other?,
         }
     };
-    update(&key, &cmd, enable)
+    update(&key, cmd, enable)
+}
+
+// Apply the new default once per Windows account. Never recreate a Run entry
+// that the user subsequently removed, even from outside MouseUp.
+fn initialize_for(root: &RegKey, cmd: &OsString) -> io::Result<()> {
+    let flags = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    let settings = root.create_subkey_with_flags(SETTINGS, flags)?.0;
+    match settings.get_value::<u32, _>(INITIALIZED) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    set_registration(root, cmd, true)?;
+    settings.set_value(INITIALIZED, &1u32)
+}
+
+pub fn initialize() -> io::Result<()> {
+    initialize_for(
+        &RegKey::predef(HKEY_CURRENT_USER),
+        &command(&env::current_exe()?)?,
+    )
+}
+
+pub fn set_enabled(enable: bool) -> io::Result<()> {
+    let root = RegKey::predef(HKEY_CURRENT_USER);
+    let cmd = command(&env::current_exe()?)?;
+    // Record an explicit choice even if initial registration previously failed.
+    root.create_subkey_with_flags(SETTINGS, KEY_SET_VALUE)?
+        .0
+        .set_value(INITIALIZED, &1u32)?;
+    set_registration(&root, &cmd, enable)
 }
 
 #[cfg(test)]
@@ -91,6 +122,28 @@ mod tests {
             command(Path::new(&format!("{path}x"))).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn first_run_enables_startup_once_and_respects_removal() -> io::Result<()> {
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        let path = format!(r"Software\MouseUp-Default-Test-{}", std::process::id());
+        let (sandbox, disposition) = root.create_subkey(&path)?;
+        assert_eq!(disposition, REG_CREATED_NEW_KEY);
+        let cmd = command(Path::new(r"C:\Tools\MouseUp\mouseup.exe"))?;
+        initialize_for(&sandbox, &cmd)?;
+        let key = sandbox.open_subkey_with_flags(RUN, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        assert!(registered(&key, &cmd)?);
+        set_registration(&sandbox, &cmd, false)?;
+        initialize_for(&sandbox, &cmd)?;
+        assert!(!registered(&key, &cmd)?);
+        set_registration(&sandbox, &cmd, true)?;
+        key.delete_value(NAME)?;
+        initialize_for(&sandbox, &cmd)?;
+        assert!(!registered(&key, &cmd)?);
+        drop(key);
+        drop(sandbox);
+        root.delete_subkey_all(path)
     }
 
     #[test]

@@ -201,6 +201,13 @@ mod app {
                     "Cursor files not found. Build the standalone package with scripts/build.ps1."
                         .into();
             }
+            if !config.library.is_empty() {
+                if let Err(e) = startup::initialize() {
+                    if error.is_empty() {
+                        error = format!("Could not set up Start with Windows: {e}");
+                    }
+                }
+            }
             let shared = Arc::new(Mutex::new(Shared {
                 config,
                 status: "Waiting for an active application".into(),

@@ -13,7 +13,7 @@ An early macOS overlay beta is available separately: [macOS beta release](https:
 - 16 cursor shapes, 12 colors and adjustable size.
 - Per-app choices, global cursor, and an option to restore the original.
 - Windows keeps its directional resize arrows on window borders, corners and standard splitters.
-- Turn on **Settings → Start with Windows** to open MouseUp in the system tray when you sign in. This option is off by default and applies to your Windows account. Turn it off before moving the EXE, then enable it from the new location.
+- **Settings → Start with Windows** is on by default. The first launch of this version registers MouseUp in the tray at sign-in for your Windows account. If you turn it off or remove the entry, MouseUp leaves it off. Turn it off before moving the EXE, then enable it from the new location.
 - Click the tray icon to open MouseUp. Right-click it and select **Exit MouseUp** to quit.
 - **Windows hotkeys** — `Ctrl+Alt+1/2` change shape, `Ctrl+Alt+0` restores the active app's original cursor, and `Ctrl+Alt+Y` pauses or resumes MouseUp.
 
